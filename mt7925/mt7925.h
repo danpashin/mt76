@@ -63,17 +63,6 @@ enum {
 	UNI_ROC_NUM
 };
 
-/* FW ENUM_CHANNEL_WIDTH_T, which differs from CMD_CBW_* */
-enum mt7925_fw_chan_width {
-	MT7925_CW_20_40MHZ,
-	MT7925_CW_80MHZ,
-	MT7925_CW_160MHZ,
-	MT7925_CW_80P80MHZ,
-	MT7925_CW_5MHZ,
-	MT7925_CW_10MHZ,
-	MT7925_CW_320MHZ,
-};
-
 enum mt7925_roc_req {
 	MT7925_ROC_REQ_JOIN,
 	MT7925_ROC_REQ_ROC,
@@ -320,7 +309,6 @@ int mt7925_mcu_get_rx_rate(struct mt792x_phy *phy, struct ieee80211_vif *vif,
 			   struct ieee80211_sta *sta, struct rate_info *rate);
 int mt7925_mcu_fw_log_2_host(struct mt792x_dev *dev, u8 ctrl);
 void mt7925_mcu_rx_event(struct mt792x_dev *dev, struct sk_buff *skb);
-int mt7925_mcu_chip_config(struct mt792x_dev *dev, const char *cmd);
 int mt7925_mcu_set_rxfilter(struct mt792x_dev *dev, u32 fif,
 			    u8 bit_op, u32 bit_map);
 
@@ -328,6 +316,7 @@ int mt7925_mac_init(struct mt792x_dev *dev);
 int mt7925_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 		       struct ieee80211_sta *sta);
 bool mt7925_mac_wtbl_update(struct mt792x_dev *dev, int idx, u32 mask);
+void mt7928_mac_clear_tx_airtime_work(struct work_struct *work);
 int mt7925_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 			 struct ieee80211_sta *sta, enum mt76_sta_event ev);
 void mt7925_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
@@ -434,6 +423,9 @@ int mt7925_mcu_wtbl_update_hdr_trans(struct mt792x_dev *dev,
 				     struct ieee80211_vif *vif,
 				     struct mt792x_bss_conf *mconf,
 				     struct mt792x_link_sta *mlink);
+int mt7925_mcu_sta_clear_tx_airtime(struct mt792x_dev *dev,
+				    struct mt792x_bss_conf *mconf,
+				    struct mt792x_link_sta *mlink);
 int mt7925_mcu_wf_rf_pin_ctrl(struct mt792x_phy *phy);
 
 int mt7925_testmode_cmd(struct ieee80211_hw *hw, struct ieee80211_vif *vif,

@@ -295,6 +295,7 @@ mt7996_key_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		void *data)
 {
 	struct mt7996_key_iter_data *it = data;
+	int err;
 
 	if (sta != it->sta)
 		return;
@@ -302,7 +303,9 @@ mt7996_key_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	if (key->link_id >= 0 && key->link_id != it->link_id)
 		return;
 
-	WARN_ON(mt7996_set_hw_key(hw, it->cmd, vif, sta, it->link_id, key));
+	err = mt7996_set_hw_key(hw, it->cmd, vif, sta, it->link_id, key);
+	WARN(err, "key %d not installed on link %u: %d\n", key->keyidx,
+	     it->link_id, err);
 }
 
 static void mt7996_vif_link_teardown(struct mt7996_phy *phy,
@@ -469,6 +472,7 @@ int mt7996_vif_link_add(struct mt76_phy *mphy, struct ieee80211_vif *vif,
 	msta_link->wcid.link_valid = ieee80211_vif_is_mld(vif);
 	msta_link->wcid.tx_info |= MT_WCID_TX_INFO_SET;
 	mt76_wcid_init(&msta_link->wcid, band_idx);
+	mt76_wcid_rx_group_pn_set(&msta_link->wcid, vif, &mlink->rx_group_pn);
 
 	if (vif->type != NL80211_IFTYPE_AP &&
 	    (!mlink->omac_idx || mlink->omac_idx > 3))
@@ -901,6 +905,12 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	}
 
 	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
+		struct mt7996_vif_link *link = mt7996_vif_link(dev, vif, link_id);
+
+		/* a replay of the key at a link add must keep the counters */
+		if (!sta && link && cmd == SET_KEY)
+			mt76_wcid_key_setup(&dev->mt76, &link->msta_link.wcid, key);
+
 		err = mt7996_set_hw_key(hw, cmd, vif, sta, link_id, key);
 		if (err)
 			break;
@@ -2593,10 +2603,13 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
 				  struct ieee80211_sta *sta,
 				  struct station_info *sinfo)
 {
+	u32 tx_packets = 0, rx_packets = 0, tx_failed = 0, tx_retries = 0;
 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
 	struct mt7996_sta_link *msta_link;
+	u64 tx_bytes = 0, rx_bytes = 0;
 	struct rate_info *txrate;
+	unsigned int link_id;
 
 	rcu_read_lock();
 
@@ -2621,10 +2634,24 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
 	}
 
-	sinfo->tx_failed = msta_link->wcid.stats.tx_failed;
+	for (link_id = 0; link_id < ARRAY_SIZE(msta->link); link_id++) {
+		struct mt7996_sta_link *iter = mt7996_sta_link(msta, link_id);
+
+		if (!iter)
+			continue;
+
+		tx_failed += iter->wcid.stats.tx_failed;
+		tx_retries += iter->wcid.stats.tx_retries;
+		tx_bytes += iter->wcid.stats.tx_bytes;
+		rx_bytes += iter->wcid.stats.rx_bytes;
+		tx_packets += iter->wcid.stats.tx_packets;
+		rx_packets += iter->wcid.stats.rx_packets;
+	}
+
+	sinfo->tx_failed = tx_failed;
 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_FAILED);
 
-	sinfo->tx_retries = msta_link->wcid.stats.tx_retries;
+	sinfo->tx_retries = tx_retries;
 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES);
 
 	sinfo->ack_signal = (s8)msta_link->ack_signal;
@@ -2635,16 +2662,16 @@ static void mt7996_sta_statistics(struct ieee80211_hw *hw,
 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_ACK_SIGNAL_AVG);
 
 	if (mtk_wed_device_active(&dev->mt76.mmio.wed)) {
-		sinfo->tx_bytes = msta_link->wcid.stats.tx_bytes;
+		sinfo->tx_bytes = tx_bytes;
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BYTES64);
 
-		sinfo->rx_bytes = msta_link->wcid.stats.rx_bytes;
+		sinfo->rx_bytes = rx_bytes;
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_BYTES64);
 
-		sinfo->tx_packets = msta_link->wcid.stats.tx_packets;
+		sinfo->tx_packets = tx_packets;
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
 
-		sinfo->rx_packets = msta_link->wcid.stats.rx_packets;
+		sinfo->rx_packets = rx_packets;
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_RX_PACKETS);
 	}
 
@@ -3032,15 +3059,16 @@ static void mt7996_ethtool_worker(void *wi_data, struct ieee80211_sta *sta)
 	struct mt76_ethtool_worker_info *wi = wi_data;
 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
 	struct mt7996_sta_link *msta_link;
+	unsigned int link_id;
 
 	if (msta->vif->deflink.mt76.idx != wi->idx)
 		return;
 
-	msta_link = mt7996_sta_link(msta, msta->deflink_id);
-	if (!msta_link)
-		return;
-
-	mt76_ethtool_worker(wi, &msta_link->wcid.stats, true);
+	for (link_id = 0; link_id < ARRAY_SIZE(msta->link); link_id++) {
+		msta_link = mt7996_sta_link(msta, link_id);
+		if (msta_link)
+			mt76_ethtool_worker(wi, &msta_link->wcid.stats, true);
+	}
 }
 
 static

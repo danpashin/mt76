@@ -123,6 +123,17 @@ mt7996_mcu_get_sta_nss(u16 mcs_map)
 	return nss ? nss - 1 : 0;
 }
 
+static const struct ieee80211_sta_he_cap *
+mt7996_mcu_get_he_phy_cap(struct mt7996_phy *phy, struct ieee80211_vif *vif)
+{
+	struct ieee80211_supported_band *sband;
+	struct mt76_phy *mphy = phy->mt76;
+
+	sband = mphy->hw->wiphy->bands[mphy->chandef.chan->band];
+
+	return ieee80211_get_he_iftype_cap(sband, vif->type);
+}
+
 static void
 mt7996_mcu_set_sta_he_mcs(struct ieee80211_link_sta *link_sta,
 			  struct mt7996_vif_link *link,
@@ -176,7 +187,24 @@ mt7996_mcu_set_sta_he_mcs(struct ieee80211_link_sta *link_sta,
 		mcs_map |= mcs << (nss * 2);
 	}
 
+	mcs_map |= GENMASK(15, 2 * max_nss);
+
 	*he_mcs = cpu_to_le16(mcs_map);
+}
+
+static void
+mt7996_mcu_set_sta_eht_mcs(struct ieee80211_link_sta *link_sta,
+			   u8 *eht_mcs, const u8 *mcs_map, int len)
+{
+	int i;
+
+	for (i = 0; i < len; i++) {
+		u8 nss = u8_get_bits(mcs_map[i], IEEE80211_EHT_MCS_NSS_RX);
+
+		nss = min(nss, link_sta->rx_nss);
+		eht_mcs[i] = u8_replace_bits(mcs_map[i], nss,
+					     IEEE80211_EHT_MCS_NSS_RX);
+	}
 }
 
 static void
@@ -1163,7 +1191,7 @@ mt7996_mcu_bss_he_tlv(struct sk_buff *skb, struct ieee80211_vif *vif,
 	struct bss_info_uni_he *he;
 	struct tlv *tlv;
 
-	cap = mt76_connac_get_he_phy_cap(phy->mt76, vif);
+	cap = mt7996_mcu_get_he_phy_cap(phy, vif);
 	if (!cap)
 		return;
 
@@ -1803,8 +1831,8 @@ mt7996_mcu_sta_eht_tlv(struct sk_buff *skb,
 
 	eht = (struct sta_rec_eht *)tlv;
 	eht->tid_bitmap = 0xff;
-	eht->mac_cap = cpu_to_le16(*(u16 *)elem->mac_cap_info);
-	eht->phy_cap = cpu_to_le64(*(u64 *)elem->phy_cap_info);
+	eht->mac_cap = cpu_to_le16(get_unaligned_le16(elem->mac_cap_info));
+	eht->phy_cap = cpu_to_le64(get_unaligned_le64(elem->phy_cap_info));
 	eht->phy_cap_ext = cpu_to_le64(elem->phy_cap_info[8]);
 
 	if (vif->type != NL80211_IFTYPE_STATION &&
@@ -1813,14 +1841,21 @@ mt7996_mcu_sta_eht_tlv(struct sk_buff *skb,
 	      IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G |
 	      IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
 	      IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G)) == 0) {
-		memcpy(eht->mcs_map_bw20, &mcs_map->only_20mhz,
-		       sizeof(eht->mcs_map_bw20));
+		mt7996_mcu_set_sta_eht_mcs(link_sta, eht->mcs_map_bw20,
+					   (const u8 *)&mcs_map->only_20mhz,
+					   sizeof(eht->mcs_map_bw20));
 		return;
 	}
 
-	memcpy(eht->mcs_map_bw80, &mcs_map->bw._80, sizeof(eht->mcs_map_bw80));
-	memcpy(eht->mcs_map_bw160, &mcs_map->bw._160, sizeof(eht->mcs_map_bw160));
-	memcpy(eht->mcs_map_bw320, &mcs_map->bw._320, sizeof(eht->mcs_map_bw320));
+	mt7996_mcu_set_sta_eht_mcs(link_sta, eht->mcs_map_bw80,
+				   (const u8 *)&mcs_map->bw._80,
+				   sizeof(eht->mcs_map_bw80));
+	mt7996_mcu_set_sta_eht_mcs(link_sta, eht->mcs_map_bw160,
+				   (const u8 *)&mcs_map->bw._160,
+				   sizeof(eht->mcs_map_bw160));
+	mt7996_mcu_set_sta_eht_mcs(link_sta, eht->mcs_map_bw320,
+				   (const u8 *)&mcs_map->bw._320,
+				   sizeof(eht->mcs_map_bw320));
 }
 
 static void
@@ -2106,7 +2141,7 @@ mt7996_mcu_sta_bfer_he(struct ieee80211_link_sta *link_sta,
 	const struct ieee80211_sta_he_cap *vc;
 	u8 snd_dim, sts;
 
-	vc = mt76_connac_get_he_phy_cap(phy->mt76, vif);
+	vc = mt7996_mcu_get_he_phy_cap(phy, vif);
 	if (!vc)
 		return;
 

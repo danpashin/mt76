@@ -16,6 +16,9 @@
 
 #define MT792x_MAX_INTERFACES	4
 #define MT792x_WTBL_SIZE	20
+#if MT792x_WTBL_SIZE > 128
+#error "MT792x_WTBL_SIZE must not exceed 128"
+#endif
 #define MT792x_WTBL_RESERVED	(MT792x_WTBL_SIZE - 1)
 #define MT792x_WTBL_STA		(MT792x_WTBL_RESERVED - MT792x_MAX_INTERFACES)
 /* Sentinel for a lazily-allocated wcid that has not yet been assigned a slot.
@@ -44,6 +47,9 @@
 #define MT792x_BASIC_RATES_TBL	14
 
 #define MT792x_WATCHDOG_TIME	(HZ / 4)
+
+#define MT792x_PERF_UPDATE_PERIOD	1000	/* ms */
+#define MT792x_PERF_IND_TIME		(HZ)	/* 1 second */
 
 #define MT792x_DRV_OWN_RETRY_COUNT	10
 #define MT792x_MCU_INIT_RETRY_COUNT	10
@@ -107,6 +113,17 @@ enum mt792x_mlo_pm_state {
 	MT792x_MLO_LINK_ASSOC,
 	MT792x_MLO_CHANGED_PS_PENDING,
 	MT792x_MLO_CHANGED_PS,
+};
+
+/* FW ENUM_CHANNEL_WIDTH_T, which differs from CMD_CBW_* */
+enum mt792x_fw_chan_width {
+	MT792x_CW_20_40MHZ,
+	MT792x_CW_80MHZ,
+	MT792x_CW_160MHZ,
+	MT792x_CW_80P80MHZ,
+	MT792x_CW_5MHZ,
+	MT792x_CW_10MHZ,
+	MT792x_CW_320MHZ,
 };
 
 DECLARE_EWMA(avg_signal, 10, 8)
@@ -175,6 +192,12 @@ struct mt792x_bss_conf {
 	/* For group-addressed frames that are sent outside a TXQ */
 	struct mt792x_link_sta bmc;
 	bool bmc_valid;
+
+	/* Tx/Rx statistics */
+	atomic64_t perf_tx_bytes;
+	atomic64_t perf_rx_bytes;
+	u64 perf_last_tx_bytes;
+	u64 perf_last_rx_bytes;
 };
 
 struct mt792x_nan_conf {
@@ -250,6 +273,7 @@ struct mt792x_vif {
 
 	struct mt792x_phy *phy;
 	bool roc_join_held; /* join ROC kept until the STA is authorized */
+	bool gtk_rekey_offload;
 	u16 valid_links;
 	u8 deflink_id;
 	enum mt792x_mlo_pm_state mlo_pm_state;
@@ -405,6 +429,9 @@ struct mt792x_dev {
 
 	struct work_struct ipv6_ns_work;
 	struct delayed_work mlo_pm_work;
+	struct work_struct clear_airtime_work;
+	spinlock_t wtbl_update_lock;
+	u32 wtbl_update_mask[MT792x_WTBL_SIZE];
 	/* IPv6 addresses for WoWLAN */
 	struct sk_buff_head ipv6_ns_list;
 
@@ -433,6 +460,11 @@ struct mt792x_dev {
 		u32 size;
 		bool reused;
 	} cached_cal;
+
+	struct {
+		struct delayed_work work;
+		bool enabled;
+	} perf;
 };
 
 static inline bool
@@ -481,6 +513,39 @@ mt792x_sta_to_link(struct mt792x_sta *msta, u8 link_id)
 
 	return rcu_dereference_protected(msta->link[link_id],
 		lockdep_is_held(&msta->vif->phy->dev->mt76.mutex));
+}
+
+/* accumulate TX bytes for the interface transmitting @len bytes */
+static inline void
+mt792x_perf_account_tx(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+		       u32 len)
+{
+	struct mt792x_vif *mvif;
+
+	if (!vif)
+		return;
+
+	mvif = (struct mt792x_vif *)vif->drv_priv;
+
+	atomic64_add(len, &mvif->bss_conf.perf_tx_bytes);
+}
+
+/* accumulate RX bytes for the interface owning @wcid */
+static inline void
+mt792x_perf_account_rx(struct mt792x_dev *dev, struct mt76_wcid *wcid, u32 len)
+{
+	struct mt792x_link_sta *link;
+
+	// allow only real station link through
+	if (!wcid || !wcid->sta)
+		return;
+
+	link = container_of(wcid, struct mt792x_link_sta, wcid);
+
+	if (!link->sta || !link->sta->vif)
+		return;
+
+	atomic64_add(len, &link->sta->vif->bss_conf.perf_rx_bytes);
 }
 
 static inline struct mt792x_link_sta *
@@ -608,6 +673,7 @@ void mt792x_set_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		    u64 timestamp);
 void mt792x_tx_worker(struct mt76_worker *w);
 void mt792x_roc_timer(struct timer_list *timer);
+u8 mt792x_chandef_to_cw(const struct cfg80211_chan_def *chandef);
 void mt792x_csa_timer(struct timer_list *timer);
 void mt792x_flush(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		  u32 queues, bool drop);
@@ -622,6 +688,9 @@ void mt792x_unassign_vif_chanctx(struct ieee80211_hw *hw,
 				 struct ieee80211_bss_conf *link_conf,
 				 struct ieee80211_chanctx_conf *ctx);
 void mt792x_set_wakeup(struct ieee80211_hw *hw, bool enabled);
+void mt792x_rx_group_pn_reset_iter(void *priv, u8 *mac,
+				   struct ieee80211_vif *vif);
+void mt792x_rx_group_pn_forget(struct ieee80211_vif *vif);
 void mt792x_get_et_strings(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			   u32 sset, u8 *data);
 int mt792x_get_et_sset_count(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
@@ -669,6 +738,16 @@ void mt792x_mac_link_bss_remove(struct mt792x_dev *dev,
 				struct mt792x_bss_conf *mconf,
 				struct mt792x_link_sta *mlink);
 void mt792x_config_mac_addr_list(struct mt792x_dev *dev);
+int mt792x_mcu_chip_config(struct mt792x_dev *dev, const char *cmd);
+int mt792x_mcu_set_dyn_pcie_gen(struct mt792x_dev *dev);
+void mt792x_perf_ind_update(struct mt792x_dev *dev, struct ieee80211_vif *vif,
+			    unsigned long delay);
+void mt792x_perf_ind_init(struct mt792x_dev *dev);
+void mt792x_perf_ind_resched(struct mt792x_dev *dev);
+int mt792x_perf_ind_trigger(struct mt792x_dev *dev, u64 val);
+int mt792x_perf_ind_trig(void *data, u64 val);
+int mt792x_perf_ind_enable_get(void *data, u64 *val);
+int mt792x_perf_ind_enable_set(void *data, u64 val);
 
 static inline char *mt792x_ram_name(struct mt792x_dev *dev)
 {
@@ -766,6 +845,9 @@ mt792x_skb_add_usb_sdio_hdr(struct mt792x_dev *dev, struct sk_buff *skb,
 int __mt792xe_mcu_drv_pmctrl(struct mt792x_dev *dev);
 int mt792xe_mcu_drv_pmctrl(struct mt792x_dev *dev);
 int mt792xe_mcu_fw_pmctrl(struct mt792x_dev *dev);
+
+#define MT792X_ACPI_FLAG_VALID  BIT(0) /* ACPI SAR is valid */
+#define MT792X_ACPI_FLAG_PCIe   BIT(3) /* Valid only when valid is set */
 
 #ifdef CONFIG_ACPI
 int mt792x_init_acpi_sar(struct mt792x_dev *dev);
